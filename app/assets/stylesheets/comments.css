@@ -112,6 +112,11 @@
       lexxy-editor.lexxy-editor--empty:not(:focus-within) {
         --lexxy-editor-rows: 3lh;
       }
+
+      .lexxy-editor__content {
+        max-block-size: 30dvh;
+        overflow-y: auto;
+      }
     }
   }
 
@@ -222,8 +227,8 @@
     }
   }
 
-  /* Show the last system comment */
-  :nth-last-child(1 of .comment-by-system) {
+  /* Show the latest system comment, which comes first in reverse chronological order */
+  :nth-child(1 of .comment-by-system) {
     display: contents;
 
     .comment__history {
@@ -232,7 +237,7 @@
   }
 
   /* Hide the "Show history" button if there's only one system comment */
-  :nth-child(1 of .comment-by-system) {
+  :nth-last-child(1 of .comment-by-system) {
     .comment__history {
       display: none;
     }

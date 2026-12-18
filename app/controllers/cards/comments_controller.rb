@@ -7,7 +7,7 @@ class Cards::CommentsController < ApplicationController
   before_action :ensure_card_is_commentable, only: :create
 
   def index
-    set_page_and_extract_portion_from @card.comments.chronologically
+    set_page_and_extract_portion_from @card.comments.reverse_chronologically
   end
 
   def create

@@ -18,6 +18,16 @@ class CommentTest < ActiveSupport::TestCase
     end
   end
 
+  test "reverse chronologically orders newest comments first" do
+    assert_equal [
+      comments(:logo_5),
+      comments(:logo_agreement_kevin),
+      comments(:logo_3),
+      comments(:logo_agreement_jz),
+      comments(:logo_1)
+    ], cards(:logo).comments.reverse_chronologically.to_a
+  end
+
   test "rich text embed variants are processed immediately on attachment" do
     comment = cards(:logo).comments.create!(body: "Check this out")
     comment.body.body.attachables # force load

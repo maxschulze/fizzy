@@ -1,6 +1,6 @@
 <%= messages_tag(card) do %>
   <% if card.published? %>
-    <%= render partial: "cards/comments/comment", collection: card.comments.preloaded.chronologically, cached: true %>
+    <%= render partial: "cards/comments/comment", collection: card.comments.preloaded.reverse_chronologically, cached: true %>
     <% if Fizzy.saas? %>
       <%= render "cards/comments/saas/new", card: card %>
     <% else %>

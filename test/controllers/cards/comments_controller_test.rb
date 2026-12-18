@@ -11,6 +11,7 @@ class Cards::CommentsControllerTest < ActionDispatch::IntegrationTest
     end
 
     assert_response :success
+    assert_select "turbo-stream[action=prepend][target=?]", dom_id(cards(:logo), :messages)
   end
 
   test "create with a content attachment in the body" do
@@ -62,6 +63,7 @@ class Cards::CommentsControllerTest < ActionDispatch::IntegrationTest
 
     assert_response :success
     assert_equal card.comments.count, @response.parsed_body.count
+    assert_equal card.comments.reverse_chronologically.map(&:id), @response.parsed_body.pluck("id")
   end
 
   test "create as JSON" do

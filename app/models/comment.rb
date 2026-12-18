@@ -19,6 +19,7 @@ class Comment < ApplicationRecord
   validate :card_is_commentable
 
   scope :chronologically, -> { order created_at: :asc, id: :desc }
+  scope :reverse_chronologically, -> { order created_at: :desc, id: :desc }
   scope :preloaded, -> { with_rich_text_body.includes(reactions: :reacter) }
   scope :by_system, -> { joins(:creator).where(creator: { role: :system }) }
   scope :by_user, -> { joins(:creator).where.not(creator: { role: :system }) }

@@ -72,6 +72,18 @@ class CardsControllerTest < ActionDispatch::IntegrationTest
     assert_select "form[action=?] button[hidden]", card_self_assignment_path(card), text: "Assign to me"
   end
 
+  test "show renders comments newest first" do
+    card = cards(:logo)
+
+    get card_path(card)
+    assert_response :success
+
+    assert_select "##{dom_id(card, :messages)} .comment[data-creator-id]" do |elements|
+      assert_equal card.comments.reverse_chronologically.map { |comment| dom_id(comment) },
+        elements.map { |element| element["id"] }
+    end
+  end
+
   test "show renders inline code in title" do
     card = cards(:logo)
     card.update_column :title, "Fix the `bug` in production"
