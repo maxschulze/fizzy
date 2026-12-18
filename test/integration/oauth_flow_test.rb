@@ -58,8 +58,8 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
 
     assert_response :bad_request
     assert_select "h2", text: "Can't authorize this app"
-    assert_select "p", text: "Unknown client"
-    assert_select "code", text: "invalid_request"
+    assert_select "p", text: Oauth::AuthorizationsController::UNKNOWN_CLIENT_MESSAGE
+    assert_select "[data-oauth-error=?]", "invalid_request"
   end
 
   test "authorization answers an invalid client_id as JSON when JSON is asked for" do
@@ -96,7 +96,7 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
 
     # Can't redirect to untrusted URI, so render HTML error page
     assert_response :bad_request
-    assert_select "code", text: "invalid_request"
+    assert_select "[data-oauth-error=?]", "invalid_request"
   end
 
   test "authorization requires PKCE" do
@@ -126,7 +126,7 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
     get_consent_screen client: client, code_challenge: nil
 
     assert_response :bad_request
-    assert_select "code", text: "invalid_request"
+    assert_select "[data-oauth-error=?]", "invalid_request"
   end
 
   test "no pre-consent error redirects to a self-registered https host" do
@@ -143,7 +143,7 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
 
       assert_response :bad_request, "#{overrides} should not redirect"
       assert_nil response.location
-      assert_select "code", text: error
+      assert_select "[data-oauth-error=?]", error
     end
   end
 
@@ -166,14 +166,15 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
     assert_equal "invalid_request", Rack::Utils.parse_query(URI.parse(response.location).query)["error"]
   end
 
-  test "consent names a self-registered redirect's port when it isn't the default" do
+  test "consent names a self-registered redirect's port, when it isn't the default, as where the name was set" do
     sign_in_as :david
     client = Oauth::Client.create!(name: "Hosted", redirect_uris: %w[ https://connector.example.com:8443/callback ], dynamically_registered: true)
 
     get_consent_screen client: client
 
     assert_response :success
-    assert_select "strong", text: "connector.example.com:8443"
+    assert_select ".oauth-client__byline", text: /\AName set by the app at connector\.example\.com:8443\z/
+    assert_equal 1, response.parsed_body.at("body").text.scan("connector.example.com:8443").size
   end
 
   test "consent restarts a self-registered client's retention period, so the sweep spares it while the code is live" do
@@ -485,41 +486,30 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
     assert_equal "http://www.example.com", query["iss"]
   end
 
-  test "consent screen lets the form redirect to the validated loopback origin" do
-    sign_in_as :david
-
-    get_consent_screen redirect_uri: "http://127.0.0.1:53682/callback"
-
-    assert_response :success
-    assert_equal [ "'self'", "http://127.0.0.1:53682" ], form_action_sources
-  end
-
-  test "consent screen lets the form redirect to the validated https origin" do
+  test "consent screen sets no form-action, so the redirect may hop on anywhere" do
     sign_in_as :david
 
     get_consent_screen client: oauth_clients(:trusted_client), redirect_uri: "https://app.example.com/oauth/callback"
 
     assert_response :success
-    assert_equal [ "'self'", "https://app.example.com" ], form_action_sources
+    assert_nil form_action_sources
   end
 
-  test "consent screen allows only the http scheme for an IPv6 loopback, which CSP cannot name" do
+  test "consent answers set no form-action" do
     sign_in_as :david
-    client = Oauth::Client.create!(name: "IPv6", redirect_uris: %w[ http://[::1]:8888/callback ], dynamically_registered: true)
 
-    get_consent_screen client: client, redirect_uri: "http://[::1]:9999/callback"
+    post_consent client: oauth_clients(:trusted_client), redirect_uri: "https://app.example.com/oauth/callback"
 
-    assert_response :success
-    assert_equal [ "'self'", "http:" ], form_action_sources
+    assert_response :redirect
+    assert_nil form_action_sources
   end
 
-  test "an unvalidated redirect_uri adds nothing to form-action" do
+  test "pages outside consent keep the app-wide form-action" do
     sign_in_as :david
 
-    get_consent_screen redirect_uri: "http://evil.com/steal"
+    untenanted { get new_session_path }
 
-    assert_response :bad_request
-    assert_equal [ "'self'" ], form_action_sources
+    assert_includes form_action_sources, "'self'"
   end
 
 
@@ -556,7 +546,7 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
 
     assert body["access_token"].start_with?("fizzy_at_")
     assert body["refresh_token"].start_with?("fizzy_rt_")
-    assert_operator body["expires_in"], :>, 0
+    assert_equal 3600, body["expires_in"], "a fresh 1-hour token reports the whole hour"
     assert_equal "Bearer", body["token_type"]
     assert_equal "read", body["scope"]
 
@@ -1244,7 +1234,7 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
 
     assert_not_nil body["access_token"]
     assert_not_nil body["refresh_token"]
-    assert_operator body["expires_in"], :>, 0
+    assert_equal 3600, body["expires_in"], "a fresh 1-hour token reports the whole hour"
     assert_not_equal old_access_token, body["access_token"]
     assert_not_equal old_refresh_token, body["refresh_token"]
   end
@@ -1688,6 +1678,45 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
     assert_equal %w[ read write ], Oauth::Client.find_by(client_id: response.parsed_body["client_id"]).scopes
   end
 
+  # As a client metadata document that names no scope is, so a client that
+  # registers before it knows what it will ask for can still ask for write, and
+  # the person picks on the consent screen.
+  test "DCR naming no scope registers read and write, and the consent screen offers both" do
+    [ {}, { scope: "" }, { scope: "offline_access" }, { scope: [] } ].each do |scope|
+      untenanted do
+        post oauth_clients_path, params: {
+          client_name: "Unscoped",
+          redirect_uris: [ "http://127.0.0.1:8888/callback" ]
+        }.merge(scope), as: :json
+      end
+
+      assert_response :created
+      assert_equal "read write", response.parsed_body["scope"], "registered with #{scope.inspect}"
+      client = Oauth::Client.find_by(client_id: response.parsed_body["client_id"])
+      assert_equal %w[ read write ], client.scopes
+
+      sign_in_as :david
+      get_consent_screen client: client, scope: "read write"
+
+      assert_response :success
+      assert_select "input[type=radio][name=scope][value=?]", "read"
+      assert_select "input[type=radio][name=scope][checked][value=?]", "read write"
+    end
+  end
+
+  test "DCR naming only scopes Fizzy doesn't issue still registers read alone" do
+    untenanted do
+      post oauth_clients_path, params: {
+        client_name: "Elsewhere",
+        redirect_uris: [ "http://127.0.0.1:8888/callback" ],
+        scope: "mcp full"
+      }, as: :json
+    end
+
+    assert_response :created
+    assert_equal "read", response.parsed_body["scope"]
+  end
+
   test "DCR refuses more redirect URIs, or longer ones, than a client needs" do
     many = (1..11).map { |port| "http://127.0.0.1:#{8000 + port}/callback" }
     long = "http://127.0.0.1:8888/#{"a" * 2000}"
@@ -2072,7 +2101,7 @@ class OauthFlowTest < ActionDispatch::IntegrationTest
 
     def form_action_sources
       response.headers["Content-Security-Policy"].split(";").map(&:strip) \
-        .find { |directive| directive.start_with?("form-action ") }.split.drop(1)
+        .find { |directive| directive.start_with?("form-action ") }&.split&.drop(1)
     end
 
     def authorization_code_for(client, code_verifier:, identity: identities(:david), scope: "read")

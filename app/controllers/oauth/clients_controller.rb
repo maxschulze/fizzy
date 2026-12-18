@@ -1,4 +1,6 @@
 class Oauth::ClientsController < Oauth::BaseController
+  allow_any_user_agent
+
   allow_unauthenticated_access
   skip_forgery_protection
 
@@ -82,31 +84,39 @@ class Oauth::ClientsController < Oauth::BaseController
 
     def registrable_uri?(uri)
       parsed = URI.parse(uri)
-      Oauth.dcr_redirect_shape?(parsed) && Oauth.dcr_vetted_https_redirect?(parsed)
+      Oauth.dcr_redirect_shape?(parsed) && Oauth.dcr_admissible_https_redirect?(parsed, serving_host: request.host)
     rescue URI::InvalidURIError
       false
     end
 
     def registrable_uris_description
       schemes = Oauth::DCR_CUSTOM_SCHEMES.map { |scheme| "#{scheme}://" }.join(" or ")
-      hosts = Oauth.dcr_allowed_https_hosts
 
       "Dynamic registration accepts local loopback redirect URIs (http://127.0.0.1, http://[::1] or http://localhost), " \
         "#{schemes} app redirects, " \
-        "#{hosts.any? ? "and https redirects on #{hosts.join(", ")}" : "and no https redirects on this server"}"
+        "and https redirects on a plain host this server doesn't run, with no userinfo or fragment"
     end
 
     def registered_client_name
       (params[:client_name] if params[:client_name].is_a?(String)).presence || "MCP Client"
     end
 
+    # A registration that names no scope (offline_access names none) gets both,
+    # as a client metadata document does, so the person picks on the consent
+    # screen. One naming only scopes Fizzy doesn't issue gets read.
     def validated_scopes
       requested = case params[:scope]
       when String then params[:scope].split
       when Array then params[:scope].select { |s| s.is_a?(String) }
       else []
       end
-      Oauth.canonical_scope(requested.join(" ")).split
+      requested = Oauth.requested_scopes(requested.join(" "))
+
+      if requested.empty?
+        Oauth::ClientMetadata::Document::DEFAULT_SCOPES
+      else
+        Oauth.canonical_scope(requested.join(" ")).split
+      end
     end
 
     def dynamic_client_registration_response(client)

@@ -71,8 +71,7 @@ Rails.application.configure do
   # OAuth is lit in tests; see OauthAvailabilityTestHelper to go dark.
   config.x.oauth.acceptance_enabled = true
   config.x.oauth.cimd_enabled = true
-  config.x.oauth.cimd_allowed_hosts = %w[ mcp.claude.ai claude.ai claude.com chatgpt.com ]
-  config.x.oauth.dcr_allowed_https_hosts = %w[ connector.example.com ]
+  config.x.oauth.cimd_allowed_hosts = %w[ mcp.claude.ai claude.ai claude.com chatgpt.com www.perplexity.ai platform.muse.ai ]
 
   # Enable multi-tenant mode for tests
   config.x.multi_tenant.enabled = true
@@ -82,6 +81,11 @@ Rails.application.configure do
   config.x.authentik.issuer = "https://authentik.example.com/application/o/fizzy/"
   config.x.authentik.client_id = "fizzy-test-client"
   config.x.authentik.client_secret = "fizzy-test-secret" # gitleaks:allow
+
+  # The open tier of metadata documents is on in tests, but not the fetch lease,
+  # whose slots parallel workers would contend for; its own tests turn it on.
+  config.x.oauth.cimd_open_registration = true
+  config.x.oauth.cimd_fetch_lease = false
 
   # Serve the Trusted Types report-only policy so system tests can inventory
   # the DOM sinks that would violate it. See TrustedTypesViolationsTestHelper.

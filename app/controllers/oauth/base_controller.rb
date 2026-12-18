@@ -2,11 +2,12 @@ class Oauth::BaseController < ApplicationController
   disallow_account_scope
 
   # Every authorization server response, errors, consent and sign-in
-  # redirects included, is uncacheable and sends no Referer, so a code, a
-  # token, a secret or an authorization request's parameters reach neither a
-  # shared cache nor the page a browser goes to next. Prepended, so it runs
-  # ahead of every callback that can halt, the app's authentication included:
-  # a halted chain skips after_actions (RFC 6749 §5.1, §5.2).
+  # redirects included, is uncacheable and sends no Referer to another site,
+  # so a code, a token, a secret or an authorization request's parameters
+  # reach neither a shared cache nor the page a browser goes to next.
+  # Prepended, so it runs ahead of every callback that can halt, the app's
+  # authentication included: a halted chain skips after_actions (RFC 6749
+  # §5.1, §5.2).
   prepend_before_action :prevent_caching, :prevent_referrer
 
   # OAuth parameters are top-level names. Rails' JSON parameter wrapping would
@@ -72,10 +73,20 @@ class Oauth::BaseController < ApplicationController
     # answers at all.
     def require_issuance_enabled
       if !Oauth::Availability.acceptance_enabled?(piloting_client_id)
-        head :not_found
+        render_dark
       elsif !Oauth::Availability.issuance_enabled?(piloting_client_id)
-        head :service_unavailable
+        render_paused
       end
+    end
+
+    # Bare statuses for apps. The browser authorization flow answers people
+    # with a page instead (Oauth::AuthorizationsController).
+    def render_dark
+      head :not_found
+    end
+
+    def render_paused
+      head :service_unavailable
     end
 
     # The client a request acts for, if it names one.
@@ -112,14 +123,14 @@ class Oauth::BaseController < ApplicationController
     end
 
     def raw_resource_count
-      encoded_resource_count(request.query_string) + body_resource_count
+      encoded_parameter_count(request.query_string, "resource") + body_resource_count
     end
 
     def body_resource_count
       if !request.request_parameters.key?("resource")
         0
       elsif request.content_mime_type == Mime[:url_encoded_form]
-        encoded_resource_count(request.raw_post)
+        encoded_parameter_count(request.raw_post, "resource")
       elsif request.content_mime_type == Mime[:json]
         JSON.parse(request.raw_post, allow_duplicate_key: false) && 1
       else
@@ -129,10 +140,20 @@ class Oauth::BaseController < ApplicationController
       2
     end
 
-    def encoded_resource_count(encoded)
-      URI.decode_www_form(encoded.to_s).count { |name, _| name == "resource" }
+    # How many times a name appears in a query string or form body as sent,
+    # bare names (resource, with no =) included. Only names are decoded, so a
+    # value Rack accepts but a strict decoder wouldn't (a raw non-ASCII byte,
+    # a stray %) can't make an unrelated parameter read as a repeat.
+    def encoded_parameter_count(encoded, name)
+      encoded.to_s.split("&").count { |pair| decoded_parameter_name(pair.split("=", 2).first) == name }
+    end
+
+    # A name that can't be decoded is one Rack refuses before any controller
+    # runs, so it's left as sent, which names nothing here.
+    def decoded_parameter_name(encoded)
+      URI.decode_www_form_component(encoded.to_s)
     rescue ArgumentError
-      2
+      encoded
     end
 
     def service_resource?(resource)
@@ -161,7 +182,11 @@ class Oauth::BaseController < ApplicationController
     end
 
     def prevent_referrer
-      response.headers["Referrer-Policy"] = "no-referrer"
+      response.headers["Referrer-Policy"] = referrer_policy
+    end
+
+    def referrer_policy
+      "no-referrer"
     end
 
     # Every error answer is announced as error.oauth, for metrics (SaaS counts

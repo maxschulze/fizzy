@@ -1,7 +1,6 @@
 require "test_helper"
 
 class Oauth::ClientTest < ActiveSupport::TestCase
-  include OauthAvailabilityTestHelper
   test "generates client_id on create" do
     client = Oauth::Client.create!(name: "Test", redirect_uris: %w[ http://127.0.0.1:8888/callback ])
     assert_equal 32, client.client_id.length
@@ -36,39 +35,40 @@ class Oauth::ClientTest < ActiveSupport::TestCase
     assert client.valid?
   end
 
-  test "dynamically registered clients may add an https host only from the allowlist" do
-    with_dcr_allowed_https_hosts "connector.example.com" do
-      vetted = Oauth::Client.new(name: "Vetted", redirect_uris: %w[ https://CONNECTOR.example.com/callback ], dynamically_registered: true)
-      unvetted = Oauth::Client.new(name: "Unvetted", redirect_uris: %w[ https://elsewhere.example/callback ], dynamically_registered: true)
-
-      assert vetted.valid?
-      assert_not unvetted.valid?
-      assert_includes unvetted.errors[:redirect_uris], "names an https host not allowed for dynamic registration: elsewhere.example"
+  test "dynamically registered clients may add an https host on any plain host we don't run" do
+    %w[ https://vscode.dev/redirect https://CONNECTOR.example.com/callback https://elsewhere.example/callback ].each do |uri|
+      assert Oauth::Client.new(name: "Hosted", redirect_uris: [ uri ], dynamically_registered: true).valid?, uri
     end
+
+    ours = Oauth::Client.new(name: "Ours", redirect_uris: %w[ https://app.fizzy.do/callback ], dynamically_registered: true)
+    assert_not ours.valid?
+    assert_includes ours.errors[:redirect_uris], "names an https host this server runs, which dynamic registration can't use: app.fizzy.do"
   end
 
-  test "dynamically registered clients accept no https host when none is allowed" do
-    with_dcr_allowed_https_hosts do
-      client = Oauth::Client.new(name: "Hosted", redirect_uris: %w[ https://connector.example.com/callback ], dynamically_registered: true)
-
-      assert_not client.valid?
-    end
-  end
-
-  test "a client keeps an https host taken off the allowlist, but can't add another" do
+  test "a client keeps an https host of ours stored before the rule, but can't add another" do
     client = Oauth::Client.create!(name: "Hosted", redirect_uris: %w[ https://connector.example.com/callback ], dynamically_registered: true)
+    client.update_column :redirect_uris, %w[ https://connector.example.com/callback https://app.fizzy.do/callback ]
 
-    with_dcr_allowed_https_hosts "other.example.com" do
-      assert client.reload.update(name: "Renamed")
-      assert client.update(redirect_uris: %w[ https://connector.example.com/callback http://127.0.0.1:8888/callback ])
-      assert_not client.update(redirect_uris: %w[ https://connector.example.com/callback https://elsewhere.example/callback ])
-    end
+    assert client.reload.update(name: "Renamed")
+    assert client.update(redirect_uris: %w[ https://app.fizzy.do/callback http://127.0.0.1:8888/callback ])
+    assert_not client.update(redirect_uris: %w[ https://app.fizzy.do/callback https://3.basecamp.com/callback ])
   end
 
-  test "manually registered clients aren't held to the dynamic registration allowlist" do
-    with_dcr_allowed_https_hosts do
-      assert Oauth::Client.new(name: "First party", redirect_uris: %w[ https://partner.example.com/callback ]).valid?
-    end
+  test "this install's own host is ours as a callback reads it, whatever port its URL options carry" do
+    mailer = Rails.application.config.action_mailer
+    saved = mailer.default_url_options
+    mailer.default_url_options = { host: "App.Fizzy.localhost:3006" }
+
+    assert Oauth.dcr_own_redirect_host?("app.fizzy.localhost")
+    assert Oauth.dcr_own_redirect_host?("served.example", serving_host: "served.example")
+    assert_not Oauth.dcr_own_redirect_host?("fizzy.localhost")
+    assert_not Oauth.dcr_own_redirect_host?("connector.example.com")
+  ensure
+    mailer.default_url_options = saved
+  end
+
+  test "manually registered clients may use our hosts" do
+    assert Oauth::Client.new(name: "First party", redirect_uris: %w[ https://app.fizzy.do/callback ]).valid?
   end
 
   test "dynamically registered clients may use the cursor and claude app schemes" do
@@ -126,11 +126,9 @@ class Oauth::ClientTest < ActiveSupport::TestCase
       assert_includes client.errors[:redirect_uris], "must be a local loopback, https or allowed app-scheme URI for dynamically registered clients", uri
     end
 
-    with_dcr_allowed_https_hosts "connector.example.com", "203.0.113.7", "3com.example", "10.0.0.1" do
-      %w[ https://connector.example.com:8443/callback https://Connector.Example.com/callback http://[::1]:8888/callback http://localhost/callback
-          https://203.0.113.7/callback https://3com.example/callback https://10.0.0.1/callback ].each do |uri|
-        assert Oauth::Client.new(name: "Plain", redirect_uris: [ uri ], dynamically_registered: true).valid?, uri
-      end
+    %w[ https://connector.example.com:8443/callback https://Connector.Example.com/callback http://[::1]:8888/callback http://localhost/callback
+        https://203.0.113.7/callback https://3com.example/callback https://10.0.0.1/callback ].each do |uri|
+      assert Oauth::Client.new(name: "Plain", redirect_uris: [ uri ], dynamically_registered: true).valid?, uri
     end
   end
 
@@ -466,6 +464,43 @@ class Oauth::ClientTest < ActiveSupport::TestCase
     assert Oauth::Client.exists?(oauth_clients(:personal_access).id)
   end
 
+  test "cleanup destroys an open-tier metadata document client no one has held a grant to, or used, for a day" do
+    untouched = travel_to(25.hours.ago) { register_open_tier_client("untouched") }
+    consented = travel_to(2.days.ago) { register_open_tier_client("consented") }
+    travel_to(25.hours.ago) { consented.touch }
+    disconnected = travel_to(2.days.ago) { register_open_tier_client("disconnected") }
+    travel_to(47.hours.ago) { identities(:david).access_tokens.create!(oauth_client: disconnected) }
+    travel_to(25.hours.ago) { disconnected.access_tokens.each(&:destroy) }
+
+    Oauth::Client.cleanup
+
+    assert_not Oauth::Client.exists?(untouched.id)
+    assert_not Oauth::Client.exists?(consented.id), "a code is out for a minute, not a day"
+    assert_not Oauth::Client.exists?(disconnected.id)
+  end
+
+  test "cleanup keeps an open-tier client used within a day, or still granted, and an allowlisted one" do
+    pending = travel_to(2.days.ago) { register_open_tier_client("pending") }
+    travel_to(23.hours.ago) { pending.touch }
+    granted = travel_to(2.days.ago) { register_open_tier_client("granted").tap { identities(:david).access_tokens.create!(oauth_client: it) } }
+    recognized = travel_to(2.days.ago) { register_metadata_document_client }
+
+    Oauth::Client.cleanup
+
+    assert Oauth::Client.exists?(pending.id)
+    assert Oauth::Client.exists?(granted.id)
+    assert Oauth::Client.exists?(recognized.id), "an allowlisted host's client keeps the full retention period"
+  end
+
+  test "destroy_if_still_unused spares an open-tier client that got a grant after it was picked" do
+    client = travel_to(2.days.ago) { register_open_tier_client("picked") }
+    picked = Oauth::Client.idle_metadata_documents.find(client.id)
+    identities(:david).access_tokens.create!(oauth_client: client)
+
+    assert_not picked.destroy_if_still_unused(Oauth::Client.idle_metadata_documents)
+    assert Oauth::Client.exists?(client.id)
+  end
+
   test "cleanup counts the retention period from the client's last grant, not its registration" do
     client = travel_to(60.days.ago) { register_client }
     token = travel_to(40.days.ago) { identities(:david).access_tokens.create!(oauth_client: client) }
@@ -690,6 +725,10 @@ class Oauth::ClientTest < ActiveSupport::TestCase
   private
     def register_metadata_document_client(**attributes)
       Oauth::Client.create! name: "Claude", client_id: "https://claude.ai/client.json", redirect_uris: %w[ https://claude.ai/callback ], client_id_metadata_document: true, **attributes
+    end
+
+    def register_open_tier_client(name)
+      register_metadata_document_client client_id: "https://#{name}.example.com/client.json", redirect_uris: [ "https://#{name}.example.com/callback" ]
     end
 
     def register_client(**attributes)

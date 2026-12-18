@@ -5,9 +5,11 @@ require_relative "authorization"
 require_relative "gvl_instrumentation"
 require_relative "cell"
 require_relative "unprocessable_attachments"
+require_relative "hotcell_pdf_previewer"
 require_relative "oauth_audit_log"
 require_relative "sentry_sql_redaction"
 require_relative "job_memory"
+require_relative "client_geo_logging"
 require_relative "../../rails_ext/active_record_tasks_database_tasks.rb"
 
 module Fizzy
@@ -105,6 +107,10 @@ module Fizzy
             end
           end
         end
+      end
+
+      initializer "fizzy_saas.logging.client_geo" do |app|
+        ActiveSupport.on_load(:action_controller_base) { include ClientGeoLogging }
       end
 
       # OAuth lifecycle events (Oauth::Audit) go to the structured log, which
@@ -232,7 +238,7 @@ module Fizzy
         ::Signup.prepend Signup
         Sessions::MagicLinksController.prepend Sessions::ReviewerSignIn
         ::User.prepend User::ReviewerEmailAddressLock
-        ::Oauth::Availability.admit_beyond_staff Identity::ReviewerSignIn.method(:reviewer?)
+        ::Oauth::Availability.admit_as_reviewer Identity::ReviewerSignIn.method(:reviewer?)
         Users::EmailAddressesController.include Users::ReviewerEmailAddressLock
         UsersController.include Users::ReviewerMembershipLock
         ApplicationController.include Authorization::Controller

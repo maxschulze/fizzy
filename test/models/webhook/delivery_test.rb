@@ -154,6 +154,21 @@ class Webhook::DeliveryTest < ActiveSupport::TestCase
     assert_equal "destination_unreachable", delivery.response[:error]
   end
 
+  test "deliver when the network can't reach the destination" do
+    [ Errno::ENETUNREACH, Errno::EADDRNOTAVAIL, Errno::EAFNOSUPPORT, Errno::EPIPE ].each do |error|
+      delivery = Webhook::Delivery.create!(webhook: webhooks(:active), event: events(:layout_commented))
+      stub_request(:post, delivery.webhook.url).to_raise(error)
+
+      tracker = delivery.webhook.delinquency_tracker
+      assert_difference -> { tracker.reload.consecutive_failures_count }, 1, error.name do
+        delivery.deliver
+      end
+
+      assert_equal "completed", delivery.state, error.name
+      assert_equal "destination_unreachable", delivery.response[:error], error.name
+    end
+  end
+
   test "deliver when an SSL error occurs" do
     delivery = webhook_deliveries(:pending)
     stub_request(:post, delivery.webhook.url).to_raise(OpenSSL::SSL::SSLError)
@@ -162,6 +177,66 @@ class Webhook::DeliveryTest < ActiveSupport::TestCase
 
     assert_equal "completed", delivery.state
     assert_equal "failed_tls", delivery.response[:error]
+  end
+
+  test "deliver when the destination answers with something other than HTTP" do
+    [ EOFError, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError ].each do |error|
+      delivery = Webhook::Delivery.create!(webhook: webhooks(:active), event: events(:layout_commented))
+      stub_request(:post, delivery.webhook.url).to_raise(error)
+
+      tracker = delivery.webhook.delinquency_tracker
+      assert_difference -> { tracker.reload.consecutive_failures_count }, 1, error.name do
+        delivery.deliver
+      end
+
+      assert_equal "completed", delivery.state, error.name
+      assert_equal "invalid_response", delivery.response[:error], error.name
+    end
+  end
+
+  test "deliver when the response has a malformed header" do
+    delivery = webhook_deliveries(:pending)
+    stub_request(:post, delivery.webhook.url).to_raise(ArgumentError.new("header field value cannot include CR/LF"))
+
+    tracker = delivery.webhook.delinquency_tracker
+    assert_difference -> { tracker.reload.consecutive_failures_count }, 1 do
+      delivery.deliver
+    end
+
+    assert_equal "completed", delivery.state
+    assert_equal "invalid_response", delivery.response[:error]
+  end
+
+  test "deliver still fails the job when the payload can't be built" do
+    delivery = webhook_deliveries(:pending)
+    delivery.webhook.renderer.stubs(:render).raises(ArgumentError)
+
+    assert_raises(ArgumentError) { delivery.deliver }
+    assert_equal "errored", delivery.state
+  end
+
+  test "deliver asks for an uncompressed response" do
+    delivery = webhook_deliveries(:pending)
+    stub_request(:post, delivery.webhook.url).to_return(status: 200)
+
+    delivery.deliver
+
+    assert_requested :post, delivery.webhook.url, headers: { "Accept-Encoding" => "identity" }
+  end
+
+  test "deliver refuses a port other than 80 or 443 without connecting" do
+    webhook = webhooks(:active)
+    webhook.update_column :url, "https://example.com:25/webhook"
+    delivery = Webhook::Delivery.create!(webhook: webhook, event: events(:layout_commented))
+
+    tracker = webhook.delinquency_tracker
+    assert_difference -> { tracker.reload.consecutive_failures_count }, 1 do
+      delivery.deliver
+    end
+
+    assert_not_requested :post, "https://example.com:25/webhook"
+    assert_equal "completed", delivery.state
+    assert_equal "forbidden_port", delivery.response[:error]
   end
 
   test "deliver when an unexpected error occurs" do
@@ -428,6 +503,26 @@ class Webhook::DeliveryTest < ActiveSupport::TestCase
     stub_dns_resolution("169.254.169.254") # AWS IMDS link-local address
 
     delivery.deliver
+
+    assert_equal "completed", delivery.state
+    assert_equal "private_uri", delivery.response[:error]
+    assert_not delivery.succeeded?
+  end
+
+  test "blocks a host that resolves to a network the deployment denies" do
+    webhook = Webhook.create!(
+      board: boards(:writebook),
+      name: "Denied Network",
+      url: "https://ours.example/webhook"
+    )
+    event = events(:layout_commented)
+    delivery = Webhook::Delivery.create!(webhook: webhook, event: event)
+
+    with_outbound_policy Surfguard::Policy.default.deny("93.184.215.0/24") do
+      stub_dns_resolution("93.184.215.14")
+
+      delivery.deliver
+    end
 
     assert_equal "completed", delivery.state
     assert_equal "private_uri", delivery.response[:error]
